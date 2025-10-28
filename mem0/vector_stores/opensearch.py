@@ -131,7 +131,7 @@ class OpenSearchDB(VectorStoreBase):
                     payload=payloads[i]
                 ))
             except Exception as e:
-                logger.error(f"Error inserting vector {id_}: {e}")
+                logger.error(f"Error inserting vector {id_}: {e}", exc_info=True, stack_info=True)
                 raise
 
         return results

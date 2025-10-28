@@ -180,6 +180,7 @@ class Memory(MemoryBase):
             self.config.embedder.config,
             self.config.vector_store.config,
         )
+        self.config.vector_store.config.embedding_model_dims = self.embedding_model.dims
         self.vector_store = VectorStoreFactory.create(
             self.config.vector_store.provider, self.config.vector_store.config
         )
@@ -584,7 +585,7 @@ class Memory(MemoryBase):
                         else:
                             logger.info("NOOP for Memory.")
                 except Exception as e:
-                    logger.error(f"Error processing memory action: {resp}, Error: {e}")
+                    logger.error(f"Error processing memory action: {resp}, Error: {e}", exc_info=True, stack_info=True)
         except Exception as e:
             logger.error(f"Error iterating new_memories_with_actions: {e}")
 
@@ -1239,6 +1240,7 @@ class AsyncMemory(MemoryBase):
             self.config.embedder.config,
             self.config.vector_store.config,
         )
+        self.config.vector_store.config.embedding_model_dims = self.embedding_model.dims
         self.vector_store = VectorStoreFactory.create(
             self.config.vector_store.provider, self.config.vector_store.config
         )
@@ -1601,7 +1603,7 @@ class AsyncMemory(MemoryBase):
                         else:
                             logger.info("NOOP for Memory (async).")
                 except Exception as e:
-                    logger.error(f"Error processing memory action (async): {resp}, Error: {e}")
+                    logger.error(f"Error processing memory action (async): {resp}, Error: {e}", exc_info=True, stack_info=True)
 
             for task, resp, event_type, mem_id in memory_tasks:
                 try:
