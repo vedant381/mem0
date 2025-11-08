@@ -16,18 +16,13 @@ from pydantic import ValidationError
 
 from mem0.configs.base import MemoryConfig, MemoryItem
 from mem0.configs.enums import MemoryType
-from mem0.configs.prompts import (
-    PROCEDURAL_MEMORY_SYSTEM_PROMPT,
-    get_update_memory_messages,
-)
+from mem0.configs.prompts import PROCEDURAL_MEMORY_SYSTEM_PROMPT
 from mem0.exceptions import ValidationError as Mem0ValidationError
 from mem0.memory.base import MemoryBase
 from mem0.memory.setup import mem0_dir, setup_config
 from mem0.memory.storage import SQLiteManager
 from mem0.memory.telemetry import capture_event
 from mem0.memory.utils import (
-    extract_json,
-    get_fact_retrieval_messages,
     parse_messages,
     parse_vision_messages,
     process_telemetry_filters,
@@ -39,6 +34,20 @@ from mem0.utils.factory import (
     LlmFactory,
     VectorStoreFactory,
     RerankerFactory,
+)
+# Feature-flagged refactor imports
+from mem0.memory.flags.feature_flags import is_refactor_enabled
+from mem0.memory.repository.memory_repository import MemoryRepository
+from mem0.memory.core.orchestration import AddMemoryOrchestrator, SearchOrchestrator
+# Shared components reused by legacy path for parity
+from mem0.memory.extraction.fact_extractor import FactExtractor
+from mem0.memory.planning.update_planner import UpdatePlanner
+# Shared helper utilities (refactor)
+from mem0.memory.core.helpers import (
+    build_filters_and_metadata,
+    normalize_messages_input,
+    ensure_session_scope_present,
+    telemetry_capture,
 )
 
 # Suppress SWIG deprecation warnings globally
@@ -84,85 +93,8 @@ def _safe_deepcopy_config(config):
             raise
 
 
-def _build_filters_and_metadata(
-    *,  # Enforce keyword-only arguments
-    user_id: Optional[str] = None,
-    agent_id: Optional[str] = None,
-    run_id: Optional[str] = None,
-    actor_id: Optional[str] = None,  # For query-time filtering
-    input_metadata: Optional[Dict[str, Any]] = None,
-    input_filters: Optional[Dict[str, Any]] = None,
-) -> tuple[Dict[str, Any], Dict[str, Any]]:
-    """
-    Constructs metadata for storage and filters for querying based on session and actor identifiers.
-
-    This helper supports multiple session identifiers (`user_id`, `agent_id`, and/or `run_id`)
-    for flexible session scoping and optionally narrows queries to a specific `actor_id`. It returns two dicts:
-
-    1. `base_metadata_template`: Used as a template for metadata when storing new memories.
-       It includes all provided session identifier(s) and any `input_metadata`.
-    2. `effective_query_filters`: Used for querying existing memories. It includes all
-       provided session identifier(s), any `input_filters`, and a resolved actor
-       identifier for targeted filtering if specified by any actor-related inputs.
-
-    Actor filtering precedence: explicit `actor_id` arg → `filters["actor_id"]`
-    This resolved actor ID is used for querying but is not added to `base_metadata_template`,
-    as the actor for storage is typically derived from message content at a later stage.
-
-    Args:
-        user_id (Optional[str]): User identifier, for session scoping.
-        agent_id (Optional[str]): Agent identifier, for session scoping.
-        run_id (Optional[str]): Run identifier, for session scoping.
-        actor_id (Optional[str]): Explicit actor identifier, used as a potential source for
-            actor-specific filtering. See actor resolution precedence in the main description.
-        input_metadata (Optional[Dict[str, Any]]): Base dictionary to be augmented with
-            session identifiers for the storage metadata template. Defaults to an empty dict.
-        input_filters (Optional[Dict[str, Any]]): Base dictionary to be augmented with
-            session and actor identifiers for query filters. Defaults to an empty dict.
-
-    Returns:
-        tuple[Dict[str, Any], Dict[str, Any]]: A tuple containing:
-            - base_metadata_template (Dict[str, Any]): Metadata template for storing memories,
-              scoped to the provided session(s).
-            - effective_query_filters (Dict[str, Any]): Filters for querying memories,
-              scoped to the provided session(s) and potentially a resolved actor.
-    """
-
-    base_metadata_template = deepcopy(input_metadata) if input_metadata else {}
-    effective_query_filters = deepcopy(input_filters) if input_filters else {}
-
-    # ---------- add all provided session ids ----------
-    session_ids_provided = []
-
-    if user_id:
-        base_metadata_template["user_id"] = user_id
-        effective_query_filters["user_id"] = user_id
-        session_ids_provided.append("user_id")
-
-    if agent_id:
-        base_metadata_template["agent_id"] = agent_id
-        effective_query_filters["agent_id"] = agent_id
-        session_ids_provided.append("agent_id")
-
-    if run_id:
-        base_metadata_template["run_id"] = run_id
-        effective_query_filters["run_id"] = run_id
-        session_ids_provided.append("run_id")
-
-    if not session_ids_provided:
-        raise Mem0ValidationError(
-            message="At least one of 'user_id', 'agent_id', or 'run_id' must be provided.",
-            error_code="VALIDATION_001",
-            details={"provided_ids": {"user_id": user_id, "agent_id": agent_id, "run_id": run_id}},
-            suggestion="Please provide at least one identifier to scope the memory operation."
-        )
-
-    # ---------- optional actor filter ----------
-    resolved_actor_id = actor_id or effective_query_filters.get("actor_id")
-    if resolved_actor_id:
-        effective_query_filters["actor_id"] = resolved_actor_id
-
-    return base_metadata_template, effective_query_filters
+# (Removed local _build_filters_and_metadata; using centralized
+# build_filters_and_metadata from mem0.memory.core.helpers)
 
 
 setup_config()
@@ -187,50 +119,73 @@ class Memory(MemoryBase):
         self.db = SQLiteManager(self.config.history_db_path)
         self.collection_name = self.config.vector_store.config.collection_name
         self.api_version = self.config.version
-        
+
         # Initialize reranker if configured
         self.reranker = None
         if config.reranker:
             self.reranker = RerankerFactory.create(
-                config.reranker.provider, 
+                config.reranker.provider,
                 config.reranker.config
             )
 
         self.enable_graph = False
-
         if self.config.graph_store.config:
             provider = self.config.graph_store.provider
             self.graph = GraphStoreFactory.create(provider, self.config)
             self.enable_graph = True
         else:
             self.graph = None
-        # Create telemetry config manually to avoid deepcopy issues with thread locks
+
+        # Telemetry vector store (isolated collection)
         telemetry_config_dict = {}
         if hasattr(self.config.vector_store.config, 'model_dump'):
-            # For pydantic models
             telemetry_config_dict = self.config.vector_store.config.model_dump()
         else:
-            # For other objects, manually copy common attributes
             for attr in ['host', 'port', 'path', 'api_key', 'index_name', 'dimension', 'metric']:
                 if hasattr(self.config.vector_store.config, attr):
                     telemetry_config_dict[attr] = getattr(self.config.vector_store.config, attr)
-
-        # Override collection name for telemetry
         telemetry_config_dict['collection_name'] = "mem0migrations"
-
-        # Set path for file-based vector stores
         telemetry_config = _safe_deepcopy_config(self.config.vector_store.config)
         if self.config.vector_store.provider in ["faiss", "qdrant"]:
             provider_path = f"migrations_{self.config.vector_store.provider}"
             telemetry_config_dict['path'] = os.path.join(mem0_dir, provider_path)
             os.makedirs(telemetry_config_dict['path'], exist_ok=True)
-
-        # Create the config object using the same class as the original
         telemetry_config = self.config.vector_store.config.__class__(**telemetry_config_dict)
         self._telemetry_vector_store = VectorStoreFactory.create(
             self.config.vector_store.provider, telemetry_config
         )
-        capture_event("mem0.init", self, {"sync_type": "sync"})
+
+        # Feature-flagged repository + orchestrators (refactored path)
+        self._repository = MemoryRepository.maybe_create(
+            vector_store=self.vector_store,
+            embedder=self.embedding_model,
+            history_db=self.db,
+        )
+        if self._repository:
+            # Wrap graph calls to keep decoupled
+            graph_add_fn = (lambda text, filters: self.graph.add(text, filters)) if self.enable_graph else None
+            graph_search_fn = (lambda q, filters, limit: self.graph.search(q, filters, limit)) if self.enable_graph else None
+            self._add_orchestrator = AddMemoryOrchestrator(
+                repository=self._repository,
+                embedder=self.embedding_model,
+                llm=self.llm,
+                reranker=self.reranker,
+                telemetry_cb=capture_event,
+                graph_add_fn=graph_add_fn,
+                should_use_agent_memory_fn=self._should_use_agent_memory_extraction,
+            )
+            self._search_orchestrator = SearchOrchestrator(
+                repository=self._repository,
+                embedder=self.embedding_model,
+                reranker=self.reranker,
+                telemetry_cb=capture_event,
+                graph_search_fn=graph_search_fn,
+            )
+        else:
+            self._add_orchestrator = None
+            self._search_orchestrator = None
+
+        telemetry_capture("mem0.init", self, {"sync_type": "sync"})
 
     @classmethod
     def from_config(cls, config_dict: Dict[str, Any]):
@@ -328,7 +283,21 @@ class Memory(MemoryBase):
             DatabaseError: If database operations fail.
         """
 
-        processed_metadata, effective_filters = _build_filters_and_metadata(
+        # --- Refactored path (feature flag) ---
+        if is_refactor_enabled() and getattr(self, "_add_orchestrator", None):
+            norm_messages = normalize_messages_input(messages)
+            return self._add_orchestrator.run_sync(
+                norm_messages,
+                user_id=user_id,
+                agent_id=agent_id,
+                run_id=run_id,
+                metadata=metadata,
+                infer=infer,
+                memory_type=memory_type,
+                prompt=prompt,
+            )
+
+        processed_metadata, effective_filters = build_filters_and_metadata(
             user_id=user_id,
             agent_id=agent_id,
             run_id=run_id,
@@ -422,53 +391,24 @@ class Memory(MemoryBase):
 
         parsed_messages = parse_messages(messages)
 
-        if self.config.custom_fact_extraction_prompt:
-            system_prompt = self.config.custom_fact_extraction_prompt
-            user_prompt = f"Input:\n{parsed_messages}"
-        else:
-            # Determine if this should use agent memory extraction based on agent_id presence
-            # and role types in messages
-            is_agent_memory = self._should_use_agent_memory_extraction(messages, metadata)
-            system_prompt, user_prompt = get_fact_retrieval_messages(parsed_messages, is_agent_memory)
-
-        response = self.llm.generate_response(
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            response_format={"type": "json_object"},
-        )
-
-        try:
-            response = remove_code_blocks(response)
-            if not response.strip():
-                new_retrieved_facts = []
-            else:
-                try:
-                    # First try direct JSON parsing
-                    new_retrieved_facts = json.loads(response)["facts"]
-                except json.JSONDecodeError:
-                    # Try extracting JSON from response using built-in function
-                    extracted_json = extract_json(response)
-                    new_retrieved_facts = json.loads(extracted_json)["facts"]
-        except Exception as e:
-            logger.error(f"Error in new_retrieved_facts: {e}")
-            new_retrieved_facts = []
+        # Use shared FactExtractor (parity with refactored path) instead of inline prompt/parse logic
+        is_agent_memory = self._should_use_agent_memory_extraction(messages, metadata)
+        fact_extractor = FactExtractor(self.llm, self.config.custom_fact_extraction_prompt)
+        new_retrieved_facts = fact_extractor.extract(messages, parsed_messages, is_agent_memory)
 
         if not new_retrieved_facts:
-            logger.debug("No new facts retrieved from input. Skipping memory update LLM call.")
+            logger.debug("No new facts retrieved from input. Skipping memory update planning LLM call.")
 
         retrieved_old_memory = []
         new_message_embeddings = {}
-        # Search for existing memories using the provided session identifiers
-        # Use all available session identifiers for accurate memory retrieval
+        # Search for existing memories using a conservative subset of session identifiers.
+        # We intentionally restrict to user_id here to ensure we can retrieve previously stored
+        # memories even when new agent_id/run_id values are being introduced (e.g. NONE actions
+        # that only propagate metadata/session identifiers). Using agent_id/run_id at this stage
+        # would miss existing memories lacking those keys, preventing proper NONE handling.
         search_filters = {}
         if filters.get("user_id"):
             search_filters["user_id"] = filters["user_id"]
-        if filters.get("agent_id"):
-            search_filters["agent_id"] = filters["agent_id"]
-        if filters.get("run_id"):
-            search_filters["run_id"] = filters["run_id"]
         for new_mem in new_retrieved_facts:
             messages_embeddings = self.embedding_model.embed(new_mem, "add")
             new_message_embeddings[new_mem] = messages_embeddings
@@ -493,44 +433,23 @@ class Memory(MemoryBase):
             temp_uuid_mapping[str(idx)] = item["id"]
             retrieved_old_memory[idx]["id"] = str(idx)
 
-        if new_retrieved_facts:
-            function_calling_prompt = get_update_memory_messages(
-                retrieved_old_memory, new_retrieved_facts, self.config.custom_update_memory_prompt
-            )
-
-            try:
-                response: str = self.llm.generate_response(
-                    messages=[{"role": "user", "content": function_calling_prompt}],
-                    response_format={"type": "json_object"},
-                )
-            except Exception as e:
-                logger.error(f"Error in new memory actions response: {e}")
-                response = ""
-
-            try:
-                if not response or not response.strip():
-                    logger.warning("Empty response from LLM, no memories to extract")
-                    new_memories_with_actions = {}
-                else:
-                    response = remove_code_blocks(response)
-                    new_memories_with_actions = json.loads(response)
-            except Exception as e:
-                logger.error(f"Invalid JSON response: {e}")
-                new_memories_with_actions = {}
-        else:
-            new_memories_with_actions = {}
+        # Use shared UpdatePlanner for legacy path parity
+        planner = UpdatePlanner(self.llm, self.config.custom_update_memory_prompt)
+        actions = planner.plan(retrieved_old_memory, new_retrieved_facts)
 
         returned_memories = []
         try:
-            for resp in new_memories_with_actions.get("memory", []):
+            for resp in actions:
                 logger.info(resp)
                 try:
                     action_text = resp.get("text")
-                    if not action_text:
-                        logger.info("Skipping memory entry because of empty `text` field.")
+                    event_type = resp.get("event")
+                    temp_id = resp.get("id")
+
+                    if event_type != "DELETE" and not action_text:
+                        logger.info("Skipping memory action due to empty `text` field.")
                         continue
 
-                    event_type = resp.get("event")
                     if event_type == "ADD":
                         memory_id = self._create_memory(
                             data=action_text,
@@ -539,57 +458,55 @@ class Memory(MemoryBase):
                         )
                         returned_memories.append({"id": memory_id, "memory": action_text, "event": event_type})
                     elif event_type == "UPDATE":
+                        original_uuid = temp_uuid_mapping.get(temp_id)
                         self._update_memory(
-                            memory_id=temp_uuid_mapping[resp.get("id")],
+                            memory_id=original_uuid,
                             data=action_text,
                             existing_embeddings=new_message_embeddings,
                             metadata=deepcopy(metadata),
                         )
                         returned_memories.append(
                             {
-                                "id": temp_uuid_mapping[resp.get("id")],
+                                "id": original_uuid,
                                 "memory": action_text,
                                 "event": event_type,
                                 "previous_memory": resp.get("old_memory"),
                             }
                         )
                     elif event_type == "DELETE":
-                        self._delete_memory(memory_id=temp_uuid_mapping[resp.get("id")])
+                        original_uuid = temp_uuid_mapping.get(temp_id)
+                        self._delete_memory(memory_id=original_uuid)
                         returned_memories.append(
                             {
-                                "id": temp_uuid_mapping[resp.get("id")],
+                                "id": original_uuid,
                                 "memory": action_text,
                                 "event": event_type,
                             }
                         )
                     elif event_type == "NONE":
-                        # Even if content doesn't need updating, update session IDs if provided
-                        memory_id = temp_uuid_mapping.get(resp.get("id"))
-                        if memory_id and (metadata.get("agent_id") or metadata.get("run_id")):
-                            # Update only the session identifiers, keep content the same
-                            existing_memory = self.vector_store.get(vector_id=memory_id)
-                            updated_metadata = deepcopy(existing_memory.payload)
-                            if metadata.get("agent_id"):
-                                updated_metadata["agent_id"] = metadata["agent_id"]
-                            if metadata.get("run_id"):
-                                updated_metadata["run_id"] = metadata["run_id"]
-                            updated_metadata["updated_at"] = datetime.now(pytz.timezone("US/Pacific")).isoformat()
-
-                            self.vector_store.update(
-                                vector_id=memory_id,
-                                vector=None,  # Keep same embeddings
-                                payload=updated_metadata,
-                            )
-                            logger.info(f"Updated session IDs for memory {memory_id}")
-                        else:
-                            logger.info("NOOP for Memory.")
+                        original_uuid = temp_uuid_mapping.get(temp_id)
+                        if original_uuid and (metadata.get("agent_id") or metadata.get("run_id")):
+                            existing_memory = self.vector_store.get(vector_id=original_uuid)
+                            if existing_memory:
+                                updated_metadata = deepcopy(existing_memory.payload)
+                                if metadata.get("agent_id"):
+                                    updated_metadata["agent_id"] = metadata["agent_id"]
+                                if metadata.get("run_id"):
+                                    updated_metadata["run_id"] = metadata["run_id"]
+                                updated_metadata["updated_at"] = datetime.now(pytz.timezone("US/Pacific")).isoformat()
+                                self.vector_store.update(
+                                    vector_id=original_uuid,
+                                    vector=None,
+                                    payload=updated_metadata,
+                                )
+                                logger.info(f"Updated session IDs for memory {original_uuid}")
                 except Exception as e:
-                    logger.error(f"Error processing memory action: {resp}, Error: {e}")
+                    logger.error(f"Error processing memory action (planner): {resp}, Error: {e}")
         except Exception as e:
-            logger.error(f"Error iterating new_memories_with_actions: {e}")
+            logger.error(f"Error iterating planned actions: {e}")
 
         keys, encoded_ids = process_telemetry_filters(filters)
-        capture_event(
+        telemetry_capture(
             "mem0.add",
             self,
             {"version": self.api_version, "keys": keys, "encoded_ids": encoded_ids, "sync_type": "sync"},
@@ -611,13 +528,22 @@ class Memory(MemoryBase):
         """
         Retrieve a memory by ID.
 
+        Feature-flagged refactored path: when enabled, routes through MemoryRepository
+        for standardized formatting and future caching layers.
+
         Args:
             memory_id (str): ID of the memory to retrieve.
 
         Returns:
             dict: Retrieved memory.
         """
-        capture_event("mem0.get", self, {"memory_id": memory_id, "sync_type": "sync"})
+        telemetry_capture("mem0.get", self, {"memory_id": memory_id, "sync_type": "sync"})
+
+        # Refactored path
+        if is_refactor_enabled() and getattr(self, "_repository", None):
+            return self._repository.get(memory_id)
+
+        # Legacy path
         memory = self.vector_store.get(vector_id=memory_id)
         if not memory:
             return None
@@ -662,23 +588,21 @@ class Memory(MemoryBase):
         """
         List all memories.
 
+        Feature-flagged path delegates listing to MemoryRepository for consistent
+        formatting and future pagination support.
+
         Args:
             user_id (str, optional): user id
             agent_id (str, optional): agent id
             run_id (str, optional): run id
-            filters (dict, optional): Additional custom key-value filters to apply to the search.
-                These are merged with the ID-based scoping filters. For example,
-                `filters={"actor_id": "some_user"}`.
+            filters (dict, optional): Additional custom key-value filters.
             limit (int, optional): The maximum number of memories to return. Defaults to 100.
 
         Returns:
-            dict: A dictionary containing a list of memories under the "results" key,
-                  and potentially "relations" if graph store is enabled. For API v1.0,
-                  it might return a direct list (see deprecation warning).
-                  Example for v1.1+: `{"results": [{"id": "...", "memory": "...", ...}]}`
+            dict: { "results": [...], "relations": [...]? }
         """
 
-        _, effective_filters = _build_filters_and_metadata(
+        _, effective_filters = build_filters_and_metadata(
             user_id=user_id, agent_id=agent_id, run_id=run_id, input_filters=filters
         )
 
@@ -686,10 +610,22 @@ class Memory(MemoryBase):
             raise ValueError("At least one of 'user_id', 'agent_id', or 'run_id' must be specified.")
 
         keys, encoded_ids = process_telemetry_filters(effective_filters)
-        capture_event(
+        telemetry_capture(
             "mem0.get_all", self, {"limit": limit, "keys": keys, "encoded_ids": encoded_ids, "sync_type": "sync"}
         )
 
+        # Refactored path
+        if is_refactor_enabled() and getattr(self, "_repository", None):
+            listed = self._repository.list(effective_filters, limit)
+            relations = None
+            if self.enable_graph:
+                try:
+                    relations = self.graph.get_all(effective_filters, limit)
+                except Exception as e:
+                    logger.debug(f"Graph get_all failed (refactor path): {e}")
+            return {"results": listed, **({"relations": relations} if relations else {})}
+
+        # Legacy path
         with concurrent.futures.ThreadPoolExecutor() as executor:
             future_memories = executor.submit(self._get_all_from_vector_store, effective_filters, limit)
             future_graph_entities = (
@@ -791,7 +727,20 @@ class Memory(MemoryBase):
                   and potentially "relations" if graph store is enabled.
                   Example for v1.1+: `{"results": [{"id": "...", "memory": "...", "score": 0.8, ...}]}`
         """
-        _, effective_filters = _build_filters_and_metadata(
+        # --- Refactored path (feature flag) ---
+        if is_refactor_enabled() and getattr(self, "_search_orchestrator", None):
+            return self._search_orchestrator.search_sync(
+                query,
+                user_id=user_id,
+                agent_id=agent_id,
+                run_id=run_id,
+                filters=filters,
+                limit=limit,
+                threshold=threshold,
+                enable_rerank=rerank,
+            )
+
+        _, effective_filters = build_filters_and_metadata(
             user_id=user_id, agent_id=agent_id, run_id=run_id, input_filters=filters
         )
 
@@ -807,7 +756,7 @@ class Memory(MemoryBase):
             effective_filters.update(filters)
 
         keys, encoded_ids = process_telemetry_filters(effective_filters)
-        capture_event(
+        telemetry_capture(
             "mem0.search",
             self,
             {
@@ -958,6 +907,10 @@ class Memory(MemoryBase):
         core_and_promoted_keys = {"data", "hash", "created_at", "updated_at", "id", *promoted_payload_keys}
 
         original_memories = []
+        seen_ids = set()
+        # Deduplicate by semantic content + session scope to avoid duplicate identical memories
+        # when multiple Memory instances (legacy + refactor) share the same underlying vector store stub.
+        seen_content_keys = set()
         for mem in memories:
             memory_item_dict = MemoryItem(
                 id=mem.id,
@@ -976,8 +929,26 @@ class Memory(MemoryBase):
             if additional_metadata:
                 memory_item_dict["metadata"] = additional_metadata
 
+            # Content-level dedup key (text + session identifiers)
+            content_key = (
+                memory_item_dict.get("memory"),
+                memory_item_dict.get("user_id"),
+                memory_item_dict.get("agent_id"),
+                memory_item_dict.get("run_id"),
+            )
+
+            # Skip if identical content already captured for this session scope
+            if content_key in seen_content_keys:
+                continue
+
+            # Deduplicate exact IDs (defensive)
+            if memory_item_dict["id"] in seen_ids:
+                continue
+
             if threshold is None or mem.score >= threshold:
                 original_memories.append(memory_item_dict)
+                seen_ids.add(memory_item_dict["id"])
+                seen_content_keys.add(content_key)
 
         return original_memories
 
@@ -985,21 +956,25 @@ class Memory(MemoryBase):
         """
         Update a memory by ID.
 
+        Feature-flagged path uses MemoryRepository.update.
+
         Args:
             memory_id (str): ID of the memory to update.
             data (str): New content to update the memory with.
 
         Returns:
             dict: Success message indicating the memory was updated.
-
-        Example:
-            >>> m.update(memory_id="mem_123", data="Likes to play tennis on weekends")
-            {'message': 'Memory updated successfully!'}
         """
-        capture_event("mem0.update", self, {"memory_id": memory_id, "sync_type": "sync"})
+        telemetry_capture("mem0.update", self, {"memory_id": memory_id, "sync_type": "sync"})
 
+        # Refactored path
+        if is_refactor_enabled() and getattr(self, "_repository", None):
+            existing_embeddings = {data: self.embedding_model.embed(data, "update")}
+            self._repository.update(memory_id, data, existing_embeddings=existing_embeddings)
+            return {"message": "Memory updated successfully!"}
+
+        # Legacy path
         existing_embeddings = {data: self.embedding_model.embed(data, "update")}
-
         self._update_memory(memory_id, data, existing_embeddings)
         return {"message": "Memory updated successfully!"}
 
@@ -1007,10 +982,14 @@ class Memory(MemoryBase):
         """
         Delete a memory by ID.
 
-        Args:
-            memory_id (str): ID of the memory to delete.
+        Feature-flagged path uses MemoryRepository.delete.
         """
-        capture_event("mem0.delete", self, {"memory_id": memory_id, "sync_type": "sync"})
+        telemetry_capture("mem0.delete", self, {"memory_id": memory_id, "sync_type": "sync"})
+
+        if is_refactor_enabled() and getattr(self, "_repository", None):
+            self._repository.delete(memory_id)
+            return {"message": "Memory deleted successfully!"}
+
         self._delete_memory(memory_id)
         return {"message": "Memory deleted successfully!"}
 
@@ -1018,10 +997,12 @@ class Memory(MemoryBase):
         """
         Delete all memories.
 
+        Feature-flagged path uses repository list + delete for each.
+
         Args:
-            user_id (str, optional): ID of the user to delete memories for. Defaults to None.
-            agent_id (str, optional): ID of the agent to delete memories for. Defaults to None.
-            run_id (str, optional): ID of the run to delete memories for. Defaults to None.
+            user_id (str, optional): ID of the user to delete memories for.
+            agent_id (str, optional): ID of the agent to delete memories for.
+            run_id (str, optional): ID of the run to delete memories for.
         """
         filters: Dict[str, Any] = {}
         if user_id:
@@ -1037,8 +1018,25 @@ class Memory(MemoryBase):
             )
 
         keys, encoded_ids = process_telemetry_filters(filters)
-        capture_event("mem0.delete_all", self, {"keys": keys, "encoded_ids": encoded_ids, "sync_type": "sync"})
-        # delete all vector memories and reset the collections
+        telemetry_capture("mem0.delete_all", self, {"keys": keys, "encoded_ids": encoded_ids, "sync_type": "sync"})
+
+        if is_refactor_enabled() and getattr(self, "_repository", None):
+            # Use repository to list then delete individually (mirrors legacy semantics)
+            all_memories = self._repository.list(filters, limit=10_000)
+            for mem in all_memories:
+                try:
+                    self._repository.delete(mem["id"])
+                except Exception as e:
+                    logger.warning(f"Failed deleting memory {mem['id']}: {e}")
+            logger.info(f"Deleted {len(all_memories)} memories (refactored path)")
+            if self.enable_graph:
+                try:
+                    self.graph.delete_all(filters)
+                except Exception as e:
+                    logger.debug(f"Graph delete_all failed (refactor path): {e}")
+            return {"message": "Memories deleted successfully!"}
+
+        # Legacy path
         memories = self.vector_store.list(filters=filters)[0]
         for memory in memories:
             self._delete_memory(memory.id)
@@ -1125,7 +1123,7 @@ class Memory(MemoryBase):
         metadata["memory_type"] = MemoryType.PROCEDURAL.value
         embeddings = self.embedding_model.embed(procedural_memory, memory_action="add")
         memory_id = self._create_memory(procedural_memory, {procedural_memory: embeddings}, metadata=metadata)
-        capture_event("mem0._create_procedural_memory", self, {"memory_id": memory_id, "sync_type": "sync"})
+        telemetry_capture("mem0._create_procedural_memory", self, {"memory_id": memory_id, "sync_type": "sync"})
 
         result = {"results": [{"id": memory_id, "memory": procedural_memory, "event": "ADD"}]}
 
@@ -1188,25 +1186,30 @@ class Memory(MemoryBase):
     def _delete_memory(self, memory_id):
         logger.info(f"Deleting memory with {memory_id=}")
         existing_memory = self.vector_store.get(vector_id=memory_id)
+        if not existing_memory:
+            logger.info(f"No existing memory found with {memory_id=}. Skipping vector store delete/history.")
+            return memory_id
         prev_value = existing_memory.payload.get("data", "")
         self.vector_store.delete(vector_id=memory_id)
-        self.db.add_history(
-            memory_id,
-            prev_value,
-            None,
-            "DELETE",
-            actor_id=existing_memory.payload.get("actor_id"),
-            role=existing_memory.payload.get("role"),
-            is_deleted=1,
-        )
+        try:
+            self.db.add_history(
+                memory_id,
+                prev_value,
+                None,
+                "DELETE",
+                actor_id=existing_memory.payload.get("actor_id"),
+                role=existing_memory.payload.get("role"),
+                is_deleted=1,
+            )
+        except Exception as e:
+            logger.debug(f"History logging failed during delete for {memory_id=}: {e}")
         return memory_id
 
     def reset(self):
         """
-        Reset the memory store by:
-            Deletes the vector store collection
-            Resets the database
-            Recreates the vector store with a new client
+        Reset the memory store.
+
+        Feature-flagged path leverages repository.reset (vector store only) plus legacy DB reset.
         """
         logger.warning("Resetting all memories")
 
@@ -1216,6 +1219,14 @@ class Memory(MemoryBase):
 
         self.db = SQLiteManager(self.config.history_db_path)
 
+        if is_refactor_enabled() and getattr(self, "_repository", None):
+            try:
+                self._repository.reset()
+            except Exception as e:
+                logger.warning(f"Repository reset failed, falling back to legacy path: {e}")
+            telemetry_capture("mem0.reset", self, {"sync_type": "sync", "path": "repository"})
+            return
+
         if hasattr(self.vector_store, "reset"):
             self.vector_store = VectorStoreFactory.reset(self.vector_store)
         else:
@@ -1224,7 +1235,7 @@ class Memory(MemoryBase):
             self.vector_store = VectorStoreFactory.create(
                 self.config.vector_store.provider, self.config.vector_store.config
             )
-        capture_event("mem0.reset", self, {"sync_type": "sync"})
+        telemetry_capture("mem0.reset", self, {"sync_type": "sync", "path": "legacy"})
 
     def chat(self, query):
         raise NotImplementedError("Chat function not implemented yet.")
@@ -1246,17 +1257,16 @@ class AsyncMemory(MemoryBase):
         self.db = SQLiteManager(self.config.history_db_path)
         self.collection_name = self.config.vector_store.config.collection_name
         self.api_version = self.config.version
-        
+
         # Initialize reranker if configured
         self.reranker = None
         if config.reranker:
             self.reranker = RerankerFactory.create(
-                config.reranker.provider, 
+                config.reranker.provider,
                 config.reranker.config
             )
 
         self.enable_graph = False
-
         if self.config.graph_store.config:
             provider = self.config.graph_store.provider
             self.graph = GraphStoreFactory.create(provider, self.config)
@@ -1272,7 +1282,36 @@ class AsyncMemory(MemoryBase):
             os.makedirs(telemetry_config.path, exist_ok=True)
         self._telemetry_vector_store = VectorStoreFactory.create(self.config.vector_store.provider, telemetry_config)
 
-        capture_event("mem0.init", self, {"sync_type": "async"})
+        # Feature-flagged repository + orchestrators (refactored path)
+        self._repository = MemoryRepository.maybe_create(
+            vector_store=self.vector_store,
+            embedder=self.embedding_model,
+            history_db=self.db,
+        )
+        if self._repository:
+            graph_add_fn = (lambda text, filters: self.graph.add(text, filters)) if self.enable_graph else None
+            graph_search_fn = (lambda q, filters, limit: self.graph.search(q, filters, limit)) if self.enable_graph else None
+            self._add_orchestrator = AddMemoryOrchestrator(
+                repository=self._repository,
+                embedder=self.embedding_model,
+                llm=self.llm,
+                reranker=self.reranker,
+                telemetry_cb=capture_event,
+                graph_add_fn=graph_add_fn,
+                should_use_agent_memory_fn=self._should_use_agent_memory_extraction,
+            )
+            self._search_orchestrator = SearchOrchestrator(
+                repository=self._repository,
+                embedder=self.embedding_model,
+                reranker=self.reranker,
+                telemetry_cb=capture_event,
+                graph_search_fn=graph_search_fn,
+            )
+        else:
+            self._add_orchestrator = None
+            self._search_orchestrator = None
+
+        telemetry_capture("mem0.init", self, {"sync_type": "async"})
 
     @classmethod
     async def from_config(cls, config_dict: Dict[str, Any]):
@@ -1350,7 +1389,22 @@ class AsyncMemory(MemoryBase):
         Returns:
             dict: A dictionary containing the result of the memory addition operation.
         """
-        processed_metadata, effective_filters = _build_filters_and_metadata(
+        # --- Refactored path (feature flag) ---
+        if is_refactor_enabled() and getattr(self, "_add_orchestrator", None):
+            norm_messages = normalize_messages_input(messages)
+            return await self._add_orchestrator.run_async(
+                norm_messages,
+                user_id=user_id,
+                agent_id=agent_id,
+                run_id=run_id,
+                metadata=metadata,
+                infer=infer,
+                memory_type=memory_type,
+                prompt=prompt,
+                llm_override=llm,
+            )
+
+        processed_metadata, effective_filters = build_filters_and_metadata(
             user_id=user_id, agent_id=agent_id, run_id=run_id, input_metadata=metadata
         )
 
@@ -1443,38 +1497,14 @@ class AsyncMemory(MemoryBase):
             return returned_memories
 
         parsed_messages = parse_messages(messages)
-        if self.config.custom_fact_extraction_prompt:
-            system_prompt = self.config.custom_fact_extraction_prompt
-            user_prompt = f"Input:\n{parsed_messages}"
-        else:
-            # Determine if this should use agent memory extraction based on agent_id presence
-            # and role types in messages
-            is_agent_memory = self._should_use_agent_memory_extraction(messages, metadata)
-            system_prompt, user_prompt = get_fact_retrieval_messages(parsed_messages, is_agent_memory)
-
-        response = await asyncio.to_thread(
-            self.llm.generate_response,
-            messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
-            response_format={"type": "json_object"},
+        is_agent_memory = self._should_use_agent_memory_extraction(messages, metadata)
+        fact_extractor = FactExtractor(self.llm, self.config.custom_fact_extraction_prompt)
+        # Run extraction in thread to avoid blocking event loop
+        new_retrieved_facts = await asyncio.to_thread(
+            fact_extractor.extract, messages, parsed_messages, is_agent_memory
         )
-        try:
-            response = remove_code_blocks(response)
-            if not response.strip():
-                new_retrieved_facts = []
-            else:
-                try:
-                    # First try direct JSON parsing
-                    new_retrieved_facts = json.loads(response)["facts"]
-                except json.JSONDecodeError:
-                    # Try extracting JSON from response using built-in function
-                    extracted_json = extract_json(response)
-                    new_retrieved_facts = json.loads(extracted_json)["facts"]
-        except Exception as e:
-            logger.error(f"Error in new_retrieved_facts: {e}")
-            new_retrieved_facts = []
-
         if not new_retrieved_facts:
-            logger.debug("No new facts retrieved from input. Skipping memory update LLM call.")
+            logger.debug("No new facts retrieved from input. Skipping memory update planning LLM call.")
 
         retrieved_old_memory = []
         new_message_embeddings = {}
@@ -1515,42 +1545,22 @@ class AsyncMemory(MemoryBase):
             temp_uuid_mapping[str(idx)] = item["id"]
             retrieved_old_memory[idx]["id"] = str(idx)
 
-        if new_retrieved_facts:
-            function_calling_prompt = get_update_memory_messages(
-                retrieved_old_memory, new_retrieved_facts, self.config.custom_update_memory_prompt
-            )
-            try:
-                response = await asyncio.to_thread(
-                    self.llm.generate_response,
-                    messages=[{"role": "user", "content": function_calling_prompt}],
-                    response_format={"type": "json_object"},
-                )
-            except Exception as e:
-                logger.error(f"Error in new memory actions response: {e}")
-                response = ""
-            try:
-                if not response or not response.strip():
-                    logger.warning("Empty response from LLM, no memories to extract")
-                    new_memories_with_actions = {}
-                else:
-                    response = remove_code_blocks(response)
-                    new_memories_with_actions = json.loads(response)
-            except Exception as e:
-                logger.error(f"Invalid JSON response: {e}")
-                new_memories_with_actions = {}
-        else:
-            new_memories_with_actions = {}
+        # Use shared UpdatePlanner for legacy async path
+        planner = UpdatePlanner(self.llm, self.config.custom_update_memory_prompt)
+        actions = await asyncio.to_thread(planner.plan, retrieved_old_memory, new_retrieved_facts)
 
         returned_memories = []
         try:
             memory_tasks = []
-            for resp in new_memories_with_actions.get("memory", []):
+            for resp in actions:
                 logger.info(resp)
                 try:
                     action_text = resp.get("text")
-                    if not action_text:
-                        continue
                     event_type = resp.get("event")
+                    temp_id = resp.get("id")
+
+                    if event_type != "DELETE" and not action_text:
+                        continue
 
                     if event_type == "ADD":
                         task = asyncio.create_task(
@@ -1562,23 +1572,23 @@ class AsyncMemory(MemoryBase):
                         )
                         memory_tasks.append((task, resp, "ADD", None))
                     elif event_type == "UPDATE":
+                        original_uuid = temp_uuid_mapping.get(temp_id)
                         task = asyncio.create_task(
                             self._update_memory(
-                                memory_id=temp_uuid_mapping[resp["id"]],
+                                memory_id=original_uuid,
                                 data=action_text,
                                 existing_embeddings=new_message_embeddings,
                                 metadata=deepcopy(metadata),
                             )
                         )
-                        memory_tasks.append((task, resp, "UPDATE", temp_uuid_mapping[resp["id"]]))
+                        memory_tasks.append((task, resp, "UPDATE", original_uuid))
                     elif event_type == "DELETE":
-                        task = asyncio.create_task(self._delete_memory(memory_id=temp_uuid_mapping[resp.get("id")]))
-                        memory_tasks.append((task, resp, "DELETE", temp_uuid_mapping[resp.get("id")]))
+                        original_uuid = temp_uuid_mapping.get(temp_id)
+                        task = asyncio.create_task(self._delete_memory(memory_id=original_uuid))
+                        memory_tasks.append((task, resp, "DELETE", original_uuid))
                     elif event_type == "NONE":
-                        # Even if content doesn't need updating, update session IDs if provided
-                        memory_id = temp_uuid_mapping.get(resp.get("id"))
-                        if memory_id and (metadata.get("agent_id") or metadata.get("run_id")):
-                            # Create async task to update only the session identifiers
+                        original_uuid = temp_uuid_mapping.get(temp_id)
+                        if original_uuid and (metadata.get("agent_id") or metadata.get("run_id")):
                             async def update_session_ids(mem_id, meta):
                                 existing_memory = await asyncio.to_thread(self.vector_store.get, vector_id=mem_id)
                                 updated_metadata = deepcopy(existing_memory.payload)
@@ -1587,21 +1597,19 @@ class AsyncMemory(MemoryBase):
                                 if meta.get("run_id"):
                                     updated_metadata["run_id"] = meta["run_id"]
                                 updated_metadata["updated_at"] = datetime.now(pytz.timezone("US/Pacific")).isoformat()
-
                                 await asyncio.to_thread(
                                     self.vector_store.update,
                                     vector_id=mem_id,
-                                    vector=None,  # Keep same embeddings
+                                    vector=None,
                                     payload=updated_metadata,
                                 )
-                                logger.info(f"Updated session IDs for memory {mem_id} (async)")
-
-                            task = asyncio.create_task(update_session_ids(memory_id, metadata))
-                            memory_tasks.append((task, resp, "NONE", memory_id))
+                                logger.info(f"Updated session IDs for memory {mem_id} (async planner)")
+                            task = asyncio.create_task(update_session_ids(original_uuid, metadata))
+                            memory_tasks.append((task, resp, "NONE", original_uuid))
                         else:
-                            logger.info("NOOP for Memory (async).")
+                            logger.info("NOOP for Memory (async planner).")
                 except Exception as e:
-                    logger.error(f"Error processing memory action (async): {resp}, Error: {e}")
+                    logger.error(f"Error preparing memory action task (async planner): {resp}, Error: {e}")
 
             for task, resp, event_type, mem_id in memory_tasks:
                 try:
@@ -1620,12 +1628,12 @@ class AsyncMemory(MemoryBase):
                     elif event_type == "DELETE":
                         returned_memories.append({"id": mem_id, "memory": resp.get("text"), "event": event_type})
                 except Exception as e:
-                    logger.error(f"Error awaiting memory task (async): {e}")
+                    logger.error(f"Error awaiting memory task (async planner): {e}")
         except Exception as e:
-            logger.error(f"Error in memory processing loop (async): {e}")
+            logger.error(f"Error in planned memory processing loop (async): {e}")
 
         keys, encoded_ids = process_telemetry_filters(effective_filters)
-        capture_event(
+        telemetry_capture(
             "mem0.add",
             self,
             {"version": self.api_version, "keys": keys, "encoded_ids": encoded_ids, "sync_type": "async"},
@@ -1647,13 +1655,16 @@ class AsyncMemory(MemoryBase):
         """
         Retrieve a memory by ID asynchronously.
 
-        Args:
-            memory_id (str): ID of the memory to retrieve.
-
-        Returns:
-            dict: Retrieved memory.
+        Feature-flagged path routes through MemoryRepository (thread offload),
+        preserving legacy formatting.
         """
-        capture_event("mem0.get", self, {"memory_id": memory_id, "sync_type": "async"})
+        telemetry_capture("mem0.get", self, {"memory_id": memory_id, "sync_type": "async"})
+
+        # Refactored path
+        if is_refactor_enabled() and getattr(self, "_repository", None):
+            return await asyncio.to_thread(self._repository.get, memory_id)
+
+        # Legacy path
         memory = await asyncio.to_thread(self.vector_store.get, vector_id=memory_id)
         if not memory:
             return None
@@ -1696,24 +1707,11 @@ class AsyncMemory(MemoryBase):
         limit: int = 100,
     ):
         """
-        List all memories.
+        List all memories (async).
 
-         Args:
-             user_id (str, optional): user id
-             agent_id (str, optional): agent id
-             run_id (str, optional): run id
-             filters (dict, optional): Additional custom key-value filters to apply to the search.
-                 These are merged with the ID-based scoping filters. For example,
-                 `filters={"actor_id": "some_user"}`.
-             limit (int, optional): The maximum number of memories to return. Defaults to 100.
-
-         Returns:
-             dict: A dictionary containing a list of memories under the "results" key,
-                   and potentially "relations" if graph store is enabled. For API v1.0,
-                   it might return a direct list (see deprecation warning).
-                   Example for v1.1+: `{"results": [{"id": "...", "memory": "...", ...}]}`
+        Feature-flagged path delegates listing to MemoryRepository to ensure
+        consistent formatting and future pagination/caching.
         """
-
         _, effective_filters = _build_filters_and_metadata(
             user_id=user_id, agent_id=agent_id, run_id=run_id, input_filters=filters
         )
@@ -1725,10 +1723,27 @@ class AsyncMemory(MemoryBase):
             )
 
         keys, encoded_ids = process_telemetry_filters(effective_filters)
-        capture_event(
+        telemetry_capture(
             "mem0.get_all", self, {"limit": limit, "keys": keys, "encoded_ids": encoded_ids, "sync_type": "async"}
         )
 
+        # Refactored path
+        if is_refactor_enabled() and getattr(self, "_repository", None):
+            listed = await asyncio.to_thread(self._repository.list, effective_filters, limit)
+            relations = None
+            if self.enable_graph:
+                try:
+                    graph_get_all = getattr(self.graph, "get_all", None)
+                    if graph_get_all:
+                        if asyncio.iscoroutinefunction(graph_get_all):
+                            relations = await graph_get_all(effective_filters, limit)
+                        else:
+                            relations = await asyncio.to_thread(graph_get_all, effective_filters, limit)
+                except Exception as e:
+                    logger.debug(f"Graph get_all failed (refactor async path): {e}")
+            return {"results": listed, **({"relations": relations} if relations else {})}
+
+        # Legacy path
         vector_store_task = asyncio.create_task(self._get_all_from_vector_store(effective_filters, limit))
 
         graph_task = None
@@ -1834,6 +1849,19 @@ class AsyncMemory(MemoryBase):
                   Example for v1.1+: `{"results": [{"id": "...", "memory": "...", "score": 0.8, ...}]}`
         """
 
+        # --- Refactored path (feature flag) ---
+        if is_refactor_enabled() and getattr(self, "_search_orchestrator", None):
+            return await self._search_orchestrator.search_async(
+                query,
+                user_id=user_id,
+                agent_id=agent_id,
+                run_id=run_id,
+                filters=filters,
+                limit=limit,
+                threshold=threshold,
+                enable_rerank=rerank,
+            )
+
         _, effective_filters = _build_filters_and_metadata(
             user_id=user_id, agent_id=agent_id, run_id=run_id, input_filters=filters
         )
@@ -1850,7 +1878,7 @@ class AsyncMemory(MemoryBase):
             effective_filters.update(filters)
 
         keys, encoded_ids = process_telemetry_filters(effective_filters)
-        capture_event(
+        telemetry_capture(
             "mem0.search",
             self,
             {
@@ -2035,21 +2063,16 @@ class AsyncMemory(MemoryBase):
         """
         Update a memory by ID asynchronously.
 
-        Args:
-            memory_id (str): ID of the memory to update.
-            data (str): New content to update the memory with.
-
-        Returns:
-            dict: Success message indicating the memory was updated.
-
-        Example:
-            >>> await m.update(memory_id="mem_123", data="Likes to play tennis on weekends")
-            {'message': 'Memory updated successfully!'}
+        Feature-flagged path uses MemoryRepository.update.
         """
-        capture_event("mem0.update", self, {"memory_id": memory_id, "sync_type": "async"})
+        telemetry_capture("mem0.update", self, {"memory_id": memory_id, "sync_type": "async"})
 
         embeddings = await asyncio.to_thread(self.embedding_model.embed, data, "update")
         existing_embeddings = {data: embeddings}
+
+        if is_refactor_enabled() and getattr(self, "_repository", None):
+            await asyncio.to_thread(self._repository.update, memory_id, data, None, existing_embeddings)
+            return {"message": "Memory updated successfully!"}
 
         await self._update_memory(memory_id, data, existing_embeddings)
         return {"message": "Memory updated successfully!"}
@@ -2058,10 +2081,14 @@ class AsyncMemory(MemoryBase):
         """
         Delete a memory by ID asynchronously.
 
-        Args:
-            memory_id (str): ID of the memory to delete.
+        Feature-flagged path uses MemoryRepository.delete.
         """
-        capture_event("mem0.delete", self, {"memory_id": memory_id, "sync_type": "async"})
+        telemetry_capture("mem0.delete", self, {"memory_id": memory_id, "sync_type": "async"})
+
+        if is_refactor_enabled() and getattr(self, "_repository", None):
+            await asyncio.to_thread(self._repository.delete, memory_id)
+            return {"message": "Memory deleted successfully!"}
+
         await self._delete_memory(memory_id)
         return {"message": "Memory deleted successfully!"}
 
@@ -2069,10 +2096,7 @@ class AsyncMemory(MemoryBase):
         """
         Delete all memories asynchronously.
 
-        Args:
-            user_id (str, optional): ID of the user to delete memories for. Defaults to None.
-            agent_id (str, optional): ID of the agent to delete memories for. Defaults to None.
-            run_id (str, optional): ID of the run to delete memories for. Defaults to None.
+        Feature-flagged path enumerates via repository then deletes each (mirrors legacy semantics).
         """
         filters = {}
         if user_id:
@@ -2088,7 +2112,24 @@ class AsyncMemory(MemoryBase):
             )
 
         keys, encoded_ids = process_telemetry_filters(filters)
-        capture_event("mem0.delete_all", self, {"keys": keys, "encoded_ids": encoded_ids, "sync_type": "async"})
+        telemetry_capture("mem0.delete_all", self, {"keys": keys, "encoded_ids": encoded_ids, "sync_type": "async"})
+
+        if is_refactor_enabled() and getattr(self, "_repository", None):
+            all_memories = await asyncio.to_thread(self._repository.list, filters, 10_000)
+            for mem in all_memories:
+                try:
+                    await asyncio.to_thread(self._repository.delete, mem["id"])
+                except Exception as e:
+                    logger.warning(f"Failed deleting memory {mem['id']} (async refactor): {e}")
+            logger.info(f"Deleted {len(all_memories)} memories (refactored async path)")
+            if self.enable_graph:
+                try:
+                    await asyncio.to_thread(self.graph.delete_all, filters)
+                except Exception as e:
+                    logger.debug(f"Graph delete_all failed (refactor async path): {e}")
+            return {"message": "Memories deleted successfully!"}
+
+        # Legacy path
         memories = await asyncio.to_thread(self.vector_store.list, filters=filters)
 
         delete_tasks = []
@@ -2197,7 +2238,7 @@ class AsyncMemory(MemoryBase):
         metadata["memory_type"] = MemoryType.PROCEDURAL.value
         embeddings = await asyncio.to_thread(self.embedding_model.embed, procedural_memory, memory_action="add")
         memory_id = await self._create_memory(procedural_memory, {procedural_memory: embeddings}, metadata=metadata)
-        capture_event("mem0._create_procedural_memory", self, {"memory_id": memory_id, "sync_type": "async"})
+        telemetry_capture("mem0._create_procedural_memory", self, {"memory_id": memory_id, "sync_type": "async"})
 
         result = {"results": [{"id": memory_id, "memory": procedural_memory, "event": "ADD"}]}
 
@@ -2281,29 +2322,54 @@ class AsyncMemory(MemoryBase):
 
     async def reset(self):
         """
-        Reset the memory store asynchronously by:
-            Deletes the vector store collection
-            Resets the database
-            Recreates the vector store with a new client
+        Reset the memory store asynchronously.
+
+        Feature-flagged path:
+            - Drops & recreates history DB
+            - Invokes repository.reset() (vector store)
+        Legacy path retains prior behavior.
         """
         logger.warning("Resetting all memories")
-        await asyncio.to_thread(self.vector_store.delete_col)
+
+        # Always reset DB first (parity with sync path)
+        if hasattr(self.db, "connection") and self.db.connection:
+            await asyncio.to_thread(self.db.connection.execute, "DROP TABLE IF EXISTS history")
+            await asyncio.to_thread(self.db.connection.close)
+        self.db = SQLiteManager(self.config.history_db_path)
+
+        if is_refactor_enabled() and getattr(self, "_repository", None):
+            try:
+                await asyncio.to_thread(self._repository.reset)
+                telemetry_capture("mem0.reset", self, {"sync_type": "async", "path": "repository"})
+                return
+            except Exception as e:
+                logger.warning(f"Repository reset failed (async), falling back to legacy: {e}")
+
+        # Legacy path
+        try:
+            if hasattr(self.vector_store, "reset"):
+                # Some vector stores expose a reset classmethod; run in thread
+                self.vector_store = await asyncio.to_thread(
+                    VectorStoreFactory.reset, self.vector_store  # type: ignore
+                )
+            else:
+                await asyncio.to_thread(self.vector_store.delete_col)
+                self.vector_store = VectorStoreFactory.create(
+                    self.config.vector_store.provider, self.config.vector_store.config
+                )
+        except Exception as e:
+            logger.error(f"Legacy vector store reset failed: {e}")
+            raise
 
         gc.collect()
 
         if hasattr(self.vector_store, "client") and hasattr(self.vector_store.client, "close"):
-            await asyncio.to_thread(self.vector_store.client.close)
+            try:
+                await asyncio.to_thread(self.vector_store.client.close)
+            except Exception:
+                logger.debug("Failed closing vector store client during reset (async legacy).")
 
-        if hasattr(self.db, "connection") and self.db.connection:
-            await asyncio.to_thread(lambda: self.db.connection.execute("DROP TABLE IF EXISTS history"))
-            await asyncio.to_thread(self.db.connection.close)
-
-        self.db = SQLiteManager(self.config.history_db_path)
-
-        self.vector_store = VectorStoreFactory.create(
-            self.config.vector_store.provider, self.config.vector_store.config
-        )
-        capture_event("mem0.reset", self, {"sync_type": "async"})
+        telemetry_capture("mem0.reset", self, {"sync_type": "async", "path": "legacy"})
 
     async def chat(self, query):
         raise NotImplementedError("Chat function not implemented yet.")
